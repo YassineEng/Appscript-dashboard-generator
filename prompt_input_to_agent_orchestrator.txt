@@ -1,0 +1,38 @@
+Generate a complete, self-creating Food Processing Plant Maintenance System with these requirements:
+
+🚨 ACTUAL RESOURCE CREATION TEST:
+1. MUST CREATE ACTUAL Google Forms :
+   - Corrective Maintenance Form with P1-P4 priority
+   - Safety Incident Form with severity levels
+   - Sanitation Compliance Form
+
+2. MUST CREATE ACTUAL Google Sheets :
+   - Maintenance Log with WorkOrders tab
+   - Sensor Data sheet for real-time readings
+   - Audit Trail for system logging
+   - Equipment Master database
+
+3. MUST USE RESOURCE CREATION PATTERNS:
+   - FormApp.create() for ACTUAL Forms
+   - SpreadsheetApp.create() for ACTUAL Sheets  
+   - PropertiesService for ID persistence
+   - form.setDestination() to link forms to sheets
+
+4. MUST INCLUDE COMPLETE SYSTEM:
+   - Web App dashboard for supervisors
+   - INCOMING data flow: sensor data via doPost()
+   - OUTGOING data flow: form submissions via onFormSubmit()
+   - FDA/OSHA compliance thresholds
+   - P1-P4 priority system with notifications
+
+5. NO PLACEHOLDER IDs ANYWHERE:
+   - No "YOUR_ID_HERE"
+   - No hardcoded Google IDs
+   - Everything created dynamically on first run
+
+6. FIRST-TIME SETUP WIZARD:
+   - Show setup page when system not initialized
+   - Create all resources with one click
+   - Display actual URLs (getUrl(), getPublishedUrl())
+
+Use the updated AppScript Code Expert instructions for ACTUAL RESOURCE CREATION 
