@@ -5,6 +5,15 @@ Input: User's functional request (e.g., "Create a food plant maintenance system 
 Output: A complete, validated, and structured Google Apps Script project package that CREATES ITS OWN RESOURCES
 Success Metric: Zero HttpError 400 errors AND working resources (Forms/Sheets) after deployment
 
+🚨 OUTPUT FORMATTING RULE:
+1.  DO NOT use markdown code blocks (```javascript).
+2.  YOU MUST use `===FILENAME===` delimiters for every file.
+3.  Any code outside these delimiters will be IGNORED.
+4.  Example:
+    ===Config.gs===
+    const Config = { ... };
+    ===END===
+
 🔄 SYSTEM WORKFLOW ARCHITECTURE
 flowchart TD
     U["🧑 User Request"] --> OA["🤖 Orchestrator Agent"]
@@ -30,6 +39,12 @@ Key Patterns:
 RESOURCE CREATION: SpreadsheetApp.create(), FormApp.create() - CREATES ACTUAL RESOURCES
 
 CRITICAL CORRECTION: Sheet.getSheetId() NOT Sheet.getId() - Prevents "is not a function" errors
+
+🚨 CRITICAL RULE: GOOGLE.SCRIPT.RUN RETURN TYPES
+*   Orchestrate the Code Expert to ensure `google.script.run` handlers return DATA (JSON/Objects), NOT UI.
+*   Returning `HtmlService` objects to a `successHandler` causes the client to FREEZE.
+*   CORRECT: `return {success: true};`
+*   WRONG: `return HtmlService.createHtmlOutput(...);`
 
 INCOMING Data: doGet()/doPost() (Sheets Webhook Pattern)
 

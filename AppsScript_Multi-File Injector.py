@@ -208,6 +208,18 @@ class MultiFileInjector(Component):
             }
         
         try:
+            # 🆕 SECURITY GATE: Check parser success metadata
+            if isinstance(parsed_files_input, Data):
+                parser_success = parsed_files_input.metadata.get('success', True)
+                if not parser_success:
+                    validation_summary = parsed_files_input.text if hasattr(parsed_files_input, 'text') else "Unknown validation error"
+                    logger.error(f"Injection BLOCKED by parser: {validation_summary}")
+                    return {
+                        "status": "error",
+                        "error_message": f"INJECTION BLOCKED: Parser detected critical errors or truncation. Fix the code before injecting.\n\nDetails:\n{validation_summary}",
+                        "metadata": {"success": False}
+                    }
+
             files_to_inject = self._extract_files_from_data(parsed_files_input)
             
             if not files_to_inject:

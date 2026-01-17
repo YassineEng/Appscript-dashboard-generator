@@ -1,13 +1,9 @@
-from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Any
 import json
 import re
-from trustcall import create_extractor
+from typing import List, Optional, Dict, Any, Tuple
 
-from lfx.base.models.chat_result import get_chat_result
 from lfx.custom.custom_component.component import Component
 from lfx.io import (
-    HandleInput,
     MessageTextInput,
     MultilineInput,
     Output,
@@ -15,111 +11,26 @@ from lfx.io import (
 from lfx.log.logger import logger
 from lfx.schema.data import Data
 
-
-class GASFileModel(BaseModel):
-    """Model for individual Google Apps Script files - LLM will populate this"""
-    filename: str = Field(..., description="File name with extension")
-    content: str = Field(..., description="Complete file content")
-    file_type: str = Field(
-        ..., 
-        description="MUST be one of: JSON, SERVER_JS, HTML. NEVER TEXT_TXT!",
-        pattern="^(JSON|SERVER_JS|HTML)$"
-    )
-    execution_order: Optional[int] = Field(
-        None, 
-        description="Optional: 0=manifest, 1=Config, 2=EventBus, 9=Main"
-    )
-
-
-class GASProjectModel(BaseModel):
-    """Complete Google Apps Script project - LLM will extract into this"""
-    files: List[GASFileModel] = Field(
-        ...,
-        description="List of files. Manifest MUST be first. NO .txt files!"
-    )
-
-
 class GoogleAppsScriptStructuredParser(Component):
     """
-    LLM-Powered Parser for Google Apps Script Projects
-    Uses LLM with structured output to parse code and prepare for injection
+    Deterministic Parser for Google Apps Script Projects.
+    Extracts files using multi-pattern regex and performs deep semantic validation.
     FIXED: No TEXT_TXT file types that cause HttpError 400
     ENHANCED: Validates resource creation patterns and Sheet.getId() errors
-    CRITICAL: Detects Sheet.getId() patterns that cause deployment failures
+    CRITICAL: Detects and auto-fixes Sheet.getId() and setDestination() errors
     """
     
-    display_name = "GAS Parser (Sheet.getId() Validator)"
-    description = "Uses LLM to parse Apps Script code. Validates resource creation patterns and CRITICAL Sheet.getId() errors."
-    icon = "code"
+    display_name = "GAS Smart Parser (Deterministic)"
+    description = "Deterministic extraction of Apps Script code. Performs deep semantic validation and self-healing fixes."
+    icon = "cpu"
     name = "GoogleAppsScriptStructuredParser"
     
     inputs = [
-        HandleInput(
-            name="llm",
-            display_name="Language Model",
-            info="LLM that supports structured output (GPT-4, Claude 3, etc.)",
-            input_types=["LanguageModel"],
-            required=True,
-        ),
         MultilineInput(
             name="llm_output",
             display_name="LLM Generated Output",
             info="Paste the complete LLM output with ===FILENAME=== delimiters",
             required=True
-        ),
-        MessageTextInput(
-            name="system_prompt",
-            display_name="System Prompt",
-            value="""You are an expert Google Apps Script parser. Extract files from the provided code.
-
-🚨 CRITICAL RESOURCE CREATION VALIDATION:
-1. Check for ACTUAL RESOURCE CREATION:
-   - Must use FormApp.create() and SpreadsheetApp.create() - NOT placeholders
-   - No "YOUR_ID_HERE" or similar placeholder strings
-   - Must use PropertiesService for ID persistence
-   - Must include setDestination() to link forms to sheets
-
-2. 🚨 CRITICAL ID METHOD VALIDATION:
-   - NEVER use Sheet.getId() - THIS METHOD DOESN'T EXIST!
-   - ALWAYS use Sheet.getSheetId() for tab IDs (returns NUMBER)
-   - Use Spreadsheet.getId() for file IDs (returns STRING)
-   - Form linking uses SPREADSHEET IDs (file IDs), NOT SHEET IDs (tab IDs)
-   - Tab URLs MUST use: #gid=${sheet.getSheetId()} format
-
-3. Manifest MUST include these RESOURCE CREATION SCOPES:
-   - "https://www.googleapis.com/auth/drive" (REQUIRED for create())
-   - "https://www.googleapis.com/auth/forms" (REQUIRED for forms)
-   - "https://www.googleapis.com/auth/script.scriptapp" (REQUIRED for triggers)
-
-4. File organization:
-   - Manifest MUST be named 'appsscript.json' (NO 00_ prefixes!)
-   - Manifest MUST be the FIRST file
-   - Should include ResourceCreator.gs or ResourceOrchestrator.gs
-   - Config.gs should use dynamic configuration (NO hardcoded IDs)
-
-5. File types MUST be exact:
-   - JSON for .json files (manifest)
-   - SERVER_JS for .gs files  
-   - HTML for .html files
-   - ⚠️ NEVER include .txt files - Google API rejects TEXT_TXT type
-
-6. Manifest validation:
-   - webapp.access: 'ANYONE' or 'ANYONE_ANONYMOUS' (NEVER 'USER_ACCESSING')
-   - Remove 'script.properties' scope (invalid)
-   - MUST include: drive, forms, script.scriptapp, script.external_request, userinfo.email
-
-Return ONLY valid file types. Skip .txt files completely.
-
-🚨 FLAG ANY Sheet.getId() patterns as CRITICAL ERRORS!""",
-            required=False,
-            advanced=True
-        ),
-        MessageTextInput(
-            name="user_prompt_template",
-            display_name="User Prompt Template",
-            value="Extract all Google Apps Script files from this code. Return structured JSON with files array. Skip any .txt files.\n\n🚨 CRITICAL: Flag any Sheet.getId() patterns as errors - they cause 'is not a function' deployment failures!\n\nCode:\n{llm_output}",
-            required=False,
-            advanced=True
         ),
         MessageTextInput(
             name="allow_placeholder_check",
@@ -148,7 +59,7 @@ Return ONLY valid file types. Skip .txt files completely.
         Output(
             name="parsed_files",
             display_name="Parsed Files (Injector Compatible)",
-            method="parse_with_llm",
+            method="parse_with_logic",
         ),
         Output(
             name="llm_extraction_report", 
@@ -174,7 +85,6 @@ Return ONLY valid file types. Skip .txt files completely.
     
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.llm_extraction_result = None
         self.parsed_files = {}
         self.validation_errors = []
         self.manifest_data = None
@@ -182,135 +92,153 @@ Return ONLY valid file types. Skip .txt files completely.
         self.excluded_files = []
         self.resource_creation_issues = []
         self.placeholder_detected = False
-        self.sheet_id_errors = []  # 🆕 Track Sheet.getId() errors
-        self.correct_id_methods = []  # 🆕 Track correct Sheet.getSheetId() usage
+        self.sheet_id_errors = []
+        self.correct_id_methods = []
+        self.llm_extraction_result = None
+        self.hallucination_report = ""
     
-    def parse_with_llm(self) -> Data:
-        """Main method: Use LLM to parse code with structured output"""
+    def parse_with_logic(self) -> Data:
+        """Main method: Deterministic multi-pattern regex extraction"""
         try:
-            # Step 1: Prepare the LLM call with structured extraction
-            llm_with_extractor = create_extractor(
-                self.llm, 
-                tools=[GASProjectModel], 
-                tool_choice="GASProjectModel"
-            )
+            logger.info("Executing deterministic extraction engine...")
+            success = self._fast_regex_extract()
             
-            # Step 2: Build the user prompt
-            user_prompt = getattr(self, 'user_prompt_template', 
-                "Extract all Google Apps Script files from this code. Return structured JSON with files array. Skip any .txt files.\n\n🚨 CRITICAL: Flag any Sheet.getId() patterns as errors - they cause 'is not a function' deployment failures!\n\nCode:\n{llm_output}"
-            ).format(llm_output=self.llm_output)
-            
-            # Step 3: Call the LLM with structured extraction
-            config_dict = {
-                "run_name": self.display_name,
-                "project_name": self.get_project_name(),
-                "callbacks": self.get_langchain_callbacks(),
-            }
-            
-            result = get_chat_result(
-                runnable=llm_with_extractor,
-                system_message=getattr(self, 'system_prompt', ''),
-                input_value=user_prompt,
-                config=config_dict,
-            )
-            
-            # Step 4: Process LLM's structured output
-            if result and hasattr(result, 'model_dump'):
-                self.llm_extraction_result = result.model_dump()
-                success = self._process_llm_extraction()
-                
-                if success:
-                    # Validate resource creation patterns
-                    self._validate_resource_creation_patterns()
-                    # 🆕 Validate Sheet ID methods
-                    self._validate_sheet_id_methods()
-                    return self._create_success_output()
-                else:
-                    return self._create_fallback_output()
+            if success:
+                # Run semantic validation and self-healing
+                self._validate_resource_creation_patterns()
+                self._run_hallucination_validator()
+                return self._create_success_output()
             else:
-                logger.warning("LLM extraction failed, using fallback")
-                return self._fallback_to_regex()
+                return self._create_fallback_output()
                 
         except Exception as e:
-            logger.error(f"LLM parsing failed: {e}")
-            return self._fallback_to_regex()
-    
-    def _process_llm_extraction(self) -> bool:
-        """Process the LLM's structured extraction result"""
-        try:
-            if 'files' not in self.llm_extraction_result:
-                logger.error("LLM extraction missing 'files' key")
-                return False
-            
-            files_data = self.llm_extraction_result['files']
-            self.parsed_files = {}
-            self.excluded_files = []
-            
-            for i, file_data in enumerate(files_data):
-                filename = file_data['filename']
-                content = file_data['content']
-                file_type = file_data['file_type']
-                
-                # ⚠️ SAFETY CHECK: Reject any TEXT_TXT from LLM
-                if file_type == 'TEXT_TXT' or filename.endswith('.txt'):
-                    self.excluded_files.append({
-                        'filename': filename,
-                        'reason': 'LLM included .txt/TEXT_TXT - excluded to prevent HttpError 400',
-                        'content_preview': content[:100]
-                    })
-                    continue
-                
-                # Validate file type is Google API compatible
-                if file_type not in ['JSON', 'SERVER_JS', 'HTML']:
-                    logger.warning(f"LLM gave invalid file type: {file_type} for {filename}")
-                    # Convert to valid type based on extension
-                    if filename.endswith('.json'):
-                        file_type = 'JSON'
-                    elif filename.endswith('.gs'):
-                        file_type = 'SERVER_JS'
-                    elif filename.endswith('.html'):
-                        file_type = 'HTML'
-                    else:
-                        # Default to SERVER_JS for unknown
-                        file_type = 'SERVER_JS'
-                
-                # Generate the API key (Google API expects specific format)
-                if filename == 'appsscript.json':
-                    api_key = 'appsscript'
-                else:
-                    # Remove .gs, .json, .html extensions for key
-                    api_key = re.sub(r'\.(gs|json|html)$', '', filename)
-                    # Remove any numeric prefixes
-                    if re.match(r'^\d{2}_', api_key):
-                        api_key = re.sub(r'^\d{2}_', '', api_key)
-                
-                # Build file info dictionary (compatible with Multi-File Injector)
-                file_info = {
-                    'original_name': filename,
-                    'content': content,
-                    'type': file_type,
-                    'full_name': filename,
-                    'extension': filename.split('.')[-1] if '.' in filename else '',
-                    'is_text_file': False,
-                    'base_name': api_key,
-                    'from_llm_extraction': True
-                }
-                
-                # Add execution order if provided by LLM
-                if 'execution_order' in file_data and file_data['execution_order'] is not None:
-                    file_info['execution_order'] = str(file_data['execution_order']).zfill(2)
-                
-                self.parsed_files[api_key] = file_info
-            
-            # Process manifest if present
-            if 'appsscript' in self.parsed_files:
-                self._process_manifest()
-            
-            return len(self.parsed_files) > 0
-            
-        except Exception as e:
-            logger.error(f"Error processing LLM extraction: {e}")
+            logger.error(f"Deterministic parsing failed: {e}")
+            return self._create_fallback_output()
+
+    def _fast_regex_extract(self) -> bool:
+        """🆕 INTERNAL: Deterministic regex extraction logic shared across methods"""
+        self.parsed_files = {}
+        self.excluded_files = []
+        
+        if not self.llm_output:
             return False
+
+        # Pattern 1: Original Multi-File Injector Format (===FILENAME===)
+        pattern_orig = r'===(.+?)===\n(.*?)\n===END==='
+        matches = re.findall(pattern_orig, self.llm_output, re.DOTALL)
+        
+        # Pattern 2: Markdown Header + Code Block Pattern (Fallback)
+        if not matches:
+            # Matches: ### 1. filename.gs ... ```code```
+            pattern_md = r'### \d+\.\s+[`"]?([\w\.]+)["`]?.*?\n+.*?```(?:\w+)?\n(.*?)\n```'
+            matches = re.findall(pattern_md, self.llm_output, re.DOTALL)
+            if matches:
+                logger.info("Found MARKDOWN pattern matches")
+
+        if not matches:
+            return False
+
+        for filename, content in matches:
+            filename = filename.strip()
+            content = content.strip()
+            
+            # Strip code fences if present in content
+            content = re.sub(r'^```\w*\n', '', content)
+            content = re.sub(r'\n```$', '', content)
+            content = content.strip()
+            
+            # Skip .txt files
+            if filename.endswith('.txt'):
+                self.excluded_files.append({
+                    'filename': filename,
+                    'reason': 'Excluded .txt file',
+                    'content_preview': content[:100]
+                })
+                continue
+            
+            # Determine file type
+            if filename.endswith('.json'):
+                file_type = 'JSON'
+            elif filename.endswith('.gs'):
+                file_type = 'SERVER_JS'
+            elif filename.endswith('.html'):
+                file_type = 'HTML'
+            else:
+                file_type = 'SERVER_JS'
+            
+            # Generate API key (base name)
+            if filename == 'appsscript.json':
+                api_key = 'appsscript'
+            else:
+                api_key = re.sub(r'\.(gs|json|html)$', '', filename)
+                # Remove common numbering prefixes
+                if re.match(r'^\d{2}_', api_key):
+                    api_key = re.sub(r'^\d{2}_', '', api_key)
+            
+            # Collision detection
+            if api_key in self.parsed_files:
+                existing_type = self.parsed_files[api_key]['type']
+                if existing_type == 'SERVER_JS' and file_type == 'HTML':
+                    continue
+                elif existing_type == 'HTML' and file_type == 'SERVER_JS':
+                    pass # Replace HTML with .gs
+            
+            self.parsed_files[api_key] = {
+                'original_name': filename,
+                'content': content,
+                'type': file_type,
+                'full_name': filename,
+                'extension': filename.split('.')[-1] if '.' in filename else '',
+                'is_text_file': False,
+                'base_name': api_key,
+                'from_fallback': True
+            }
+
+        # Process manifest if present
+        if 'appsscript' in self.parsed_files:
+            self._process_manifest()
+
+        return len(self.parsed_files) > 0
+    def _create_success_output(self) -> Data:
+        """Create successful output after deterministic extraction"""
+        summary = self._generate_llm_summary() # Method name kept for compatibility
+        
+        # Determine if we should block injection based on critical errors
+        has_critical_error = any("❌" in issue or "UNCLOSED" in issue for issue in self.resource_creation_issues)
+        if len(self.sheet_id_errors) > 0:
+            has_critical_error = True
+            
+        output_value = {
+            "files": self.parsed_files,
+            "file_count": len(self.parsed_files),
+            "manifest_present": 'appsscript' in self.parsed_files,
+            "validation_errors": self.validation_errors,
+            "excluded_files": self.excluded_files,
+            "fixes_applied": self.fixes_applied,
+            "resource_creation_issues": self.resource_creation_issues,
+            "placeholder_detected": self.placeholder_detected,
+            "sheet_id_errors": self.sheet_id_errors,
+            "correct_id_methods": self.correct_id_methods,
+            "hallucination_report": getattr(self, 'hallucination_report', "Validator not run"),
+            "parser_version": "deterministic-smart-v5.2"
+        }
+        
+        return Data(
+            value=output_value,
+            text=summary,
+            metadata={
+                "success": not has_critical_error, # Block if critical errors exist
+                "deterministic": True
+            }
+        )
+    
+    def _create_fallback_output(self) -> Data:
+        """Fallback output if no files could be parsed"""
+        return Data(
+            value={"files": {}, "error": "No files found in input. Ensure you use ===FILENAME=== delimiters."},
+            text="❌ PARSING FAILED: No files found. Check your delimiters.",
+            metadata={"success": False}
+        )
     
     def _process_manifest(self):
         """Process and fix the manifest file with enhanced resource creation validation"""
@@ -447,61 +375,213 @@ Return ONLY valid file types. Skip .txt files completely.
                 "Missing form.setDestination() to link forms to sheets"
             )
     
-    def _validate_sheet_id_methods(self):
-        """🆕 VALIDATE SHEET ID METHODS - CRITICAL TO PREVENT DEPLOYMENT FAILURES"""
-        if getattr(self, 'validate_sheet_id_methods', 'true').lower() != 'true':
+    def _run_hallucination_validator(self):
+        """🆕 RUN ENHANCED HALLUCINATION VALIDATOR - CRITICAL TO PREVENT DEPLOYMENT FAILURES"""
+        if not self.parsed_files:
             return
             
+        # Step 1: Apply AUTO-FIXES (Self-Healing)
+        self._apply_auto_fixes()
+        
+        # Step 2: Run Validation
+        logger.info(f"Running embedded hallucination validator on {len(self.parsed_files)} files")
+        
+        # Internal Constants
+        HALLUCINATED_METHODS = {
+            '.getSheetBySheetId(': {'correct': 'ss.getSheets().find(s => s.getSheetId() === Number(id))', 'error_type': 'Sheet Access', 'severity': 'CRITICAL'},
+            'Sheet.getId()': {'correct': 'Sheet.getSheetId() for tab IDs', 'error_type': 'ID Method', 'severity': 'CRITICAL'},
+            '.getPublishedUrl()': {'correct': '.getUrl() for Spreadsheets (only Forms have getPublishedUrl)', 'error_type': 'Hallucination', 'severity': 'CRITICAL'},
+            '.addDateTimeItem()': {'correct': '.addDateItem() or .addTimeItem()', 'error_type': 'Form Field', 'severity': 'CRITICAL'},
+            '.getActiveForm()': {'correct': 'FormApp.openById(formId)', 'error_type': 'Form Access', 'severity': 'HIGH', 'context': 'Web Apps only'},
+            '.addParagraphText()': {'correct': '.addParagraphTextItem()', 'error_type': 'Form Field', 'severity': 'CRITICAL'},
+            '.addTextAreaItem()': {'correct': '.addParagraphTextItem()', 'error_type': 'Form Field', 'severity': 'CRITICAL'},
+            '.addParagraphItem()': {'correct': '.addParagraphTextItem()', 'error_type': 'Form Field', 'severity': 'CRITICAL'},
+            '.forUrl()': {'correct': '.forSpreadsheet(ssId).onFormSubmit()', 'error_type': 'Trigger Creation', 'severity': 'CRITICAL'},
+            '.forUserFacingTrigger()': {'correct': "No trigger needed for doPost - it's automatic", 'error_type': 'Trigger Creation', 'severity': 'HIGH'},
+            r'google\.script\.run\.[a-zA-Z0-9_]+\(\)\s*(?:[;+\-\)]|\.(?:replace|toString|toLowerCase|toUpperCase|substring|split|trim))': {'correct': 'google.script.run is asynchronous and returns void. Use .withSuccessHandler().', 'error_type': 'Async Error', 'severity': 'CRITICAL'},
+        }
+        
+        SYNTAX_ERRORS = {
+            r'function\s+(\w+)\s*\(.*?\)\s*\{.*?\}\s*const\s+\1\s*=': {'description': 'Identifier redeclaration (function then const)', 'severity': 'CRITICAL'},
+            r'\.\.\.\s*$': {'description': 'File content appears truncated by the AI (found "...")', 'severity': 'CRITICAL'},
+            r'["\']\s*[;,]?\s*$': {'description': 'File ends with an unclosed string or statement (likely truncated)', 'severity': 'CRITICAL'},
+            r';\s*\.': {'description': 'Dangling method call (semicolon before dot)', 'severity': 'CRITICAL'}
+        }
+        
+        ALLOWED_FORM_METHODS = [
+            'addTextItem', 'addParagraphTextItem', 'addListItem', 'addCheckboxItem', 'addMultipleChoiceItem',
+            'addScaleItem', 'addGridItem', 'addCheckboxGridItem', 'addDateItem', 'addTimeItem',
+            'addDurationItem', 'addImageItem', 'addPageBreakItem', 'addSectionHeaderItem', 'addVideoItem',
+        ]
+
+        errors = []
+        warnings = []
+
+        for api_key, file_info in self.parsed_files.items():
+            filename = file_info.get('original_name', api_key)
+            content = file_info.get('content', '')
+            file_type = file_info.get('type', '')
+            
+            if file_type in ['SERVER_JS', 'HTML']:
+                lines = content.split('\n')
+                for line_num, line in enumerate(lines, 1):
+                    # Check for hallucinated methods
+                    for method, details in HALLUCINATED_METHODS.items():
+                        if method in line:
+                            if method == 'Sheet.getId()':
+                                if re.search(r'[sS]heet.*\.getId\(\)', line):
+                                    errors.append(f"📁 {filename}:{line_num} | ❌ Hallucinated method: {method} | ✅ Correct: {details['correct']}")
+                            elif method == '.getPublishedUrl()':
+                                # Only error if it looks like it's being called on a spreadsheet
+                                if re.search(r'(?:ss|spreadsheet|sheet|SpreadsheetApp)\.getPublishedUrl\(', line):
+                                    errors.append(f"📁 {filename}:{line_num} | ❌ Hallucinated method: {method} | ✅ Correct: {details['correct']}")
+                            else:
+                                errors.append(f"📁 {filename}:{line_num} | ❌ Hallucinated method: {method} | ✅ Correct: {details['correct']}")
+                    
+                    # Check for google.script.run async hallucinations
+                    if 'google.script.run' in line:
+                        if re.search(r'google\.script\.run\.[a-zA-Z0-9_]+\(\)\s*(?:[;+\-]|\.replace)', line):
+                             errors.append(f"📁 {filename}:{line_num} | ❌ ASYNC ERROR: google.script.run used as a return value. It is asynchronous!")
+                    
+                    # Check for unknown Form methods
+                    if 'FormApp' in line or 'form.' in line:
+                        form_methods = re.findall(r'\.add(\w+)\(', line)
+                        for method_name in form_methods:
+                            full_method = f'add{method_name}'
+                            if full_method not in ALLOWED_FORM_METHODS:
+                                warnings.append(f"📁 {filename}:{line_num} | ⚠️ Unknown Form method: .{full_method}()")
+                
+                # Check for syntax errors
+                for pattern, details in SYNTAX_ERRORS.items():
+                    if re.search(pattern, content, re.MULTILINE | re.DOTALL):
+                        errors.append(f"📁 {filename} | ❌ {details['description']}")
+
+                # 🚨 BRACE & PARENTHESIS BALANCE CHECK
+                o_brace = content.count('{')
+                c_brace = content.count('}')
+                o_paren = content.count('(')
+                c_paren = content.count(')')
+                
+                if o_brace > c_brace:
+                    errors.append(f"📁 {filename} | ❌ UNCLOSED BLOCK: Missing {o_brace - c_brace} closing brace(s) '}}'. (Truncation detected)")
+                if o_paren > c_paren:
+                    errors.append(f"📁 {filename} | ❌ UNCLOSED STATEMENT: Missing {o_paren - c_paren} closing parenthesis ')'. (Truncation detected)")
+                
+                # STRING QUOTE BALANCE
+                s_quotes = content.count("'") - content.count("\\'")
+                d_quotes = content.count('"') - content.count('\\"')
+                if s_quotes % 2 != 0:
+                    errors.append(f"📁 {filename} | ❌ UNCLOSED STRING: Found an odd number of single quotes. (Truncation detected)")
+                if d_quotes % 2 != 0:
+                    errors.append(f"📁 {filename} | ❌ UNCLOSED STRING: Found an odd number of double quotes. (Truncation detected)")
+
+            # Manifest Specific Validation
+            if filename == 'appsscript.json' or api_key == 'appsscript':
+                try:
+                    manifest = json.loads(content)
+                    scopes = manifest.get('oauthScopes', [])
+                    for scope in scopes:
+                        if 'googleapis.com' in scope and '/auth/' not in scope:
+                            errors.append(f"📁 {filename} | ❌ Invalid OAuth Scope: {scope} | ✅ Correct: {scope.replace('googleapis.com/', 'googleapis.com/auth/')}")
+                except:
+                    pass
+
+        # Build Report
+        # Add Sheet ID errors to main errors list for reporting
+        for s_err in self.sheet_id_errors:
+            errors.append(f"📁 {s_err['filename']} | ❌ {s_err['error_type']} | Pattern: {s_err['pattern']}")
+
+        if not errors:
+            self.hallucination_report = "✅ VALIDATION PASSED: No hallucinated methods detected."
+        else:
+            self.hallucination_report = f"❌ VALIDATION FAILED: {len(errors)} error(s) found\n\n" + "\n".join(errors)
+            if not hasattr(self, 'resource_creation_issues'):
+                self.resource_creation_issues = []
+            for err in errors:
+                if err not in self.resource_creation_issues:
+                    self.resource_creation_issues.append(err)
+        
+        if warnings:
+            self.hallucination_report += f"\n\n⚠️ {len(warnings)} warning(s):\n" + "\n".join(warnings)
+        
+        if self.fixes_applied:
+            self.hallucination_report += f"\n\n🔧 {len(self.fixes_applied)} auto-fix(es) applied."
+
+        # Sheet ID Validation Logic (Refined to avoid false positives)
         self.sheet_id_errors = []
         self.correct_id_methods = []
         
-        sheet_id_error_patterns = [
-            r'\.getId\(\s*\)',  # sheet.getId()
-            r'\.getId\s*\('  # sheet.getId(
-        ]
+        # Pattern to find .getId() and check the preceding object
+        # We target variables that look like sheets (contain 'sheet' or 'tab')
+        # or are loose calls on unknown objects.
+        # We EXCLUDE known valid object patterns.
+        id_call_pattern = r'(\w+)\.getId\s*\(\s*\)'
         
-        sheet_id_correct_patterns = [
-            r'\.getSheetId\(\s*\)',  # sheet.getSheetId()
-            r'\.getSheetId\s*\('  # sheet.getSheetId(
-        ]
-        
-        spreadsheet_id_correct_patterns = [
-            r'spreadsheet\.getId\(\s*\)',  # spreadsheet.getId()
-            r'Spreadsheet\.getId\(\s*\)',  # Spreadsheet.getId()
-        ]
+        valid_id_objects = ['spreadsheet', 'ss', 'form', 'file', 'folder', 'drive', 'app', 'blob']
         
         for filename, file_info in self.parsed_files.items():
             content = file_info['content']
             
-            # Check for Sheet.getId() errors (CRITICAL)
-            for pattern in sheet_id_error_patterns:
-                matches = re.findall(pattern, content, re.IGNORECASE)
-                for match in matches:
+            # 1. Broad search for .getId()
+            for obj_name, full_match in re.findall(r'(\w+)(\.getId\s*\(\s*\))', content, re.IGNORECASE):
+                obj_lower = obj_name.lower()
+                # If the object name contains 'sheet' or 'tab', OR it's not a known valid object
+                # We check for substrings like 'form' or 'spreadsheet' to avoid false positives 
+                # on variables like 'maintenanceSheet' (if it's a Spreadsheet) or 'cmForm'
+                is_spreadsheet_like = any(v in obj_lower for v in ['spreadsheet', 'ss', 'spsht'])
+                is_form_like = 'form' in obj_lower
+                is_other_valid = any(v == obj_lower for v in ['file', 'folder', 'drive', 'app', 'blob'])
+                
+                is_likely_sheet = ('sheet' in obj_lower or 'tab' in obj_lower) and not is_spreadsheet_like
+                
+                if is_likely_sheet or (not is_spreadsheet_like and not is_form_like and not is_other_valid):
+                    # Double check it hasn't already been caught
                     self.sheet_id_errors.append({
                         'filename': file_info['original_name'],
-                        'pattern': match.strip(),
-                        'error_type': 'Sheet.getId() - METHOD DOES NOT EXIST!'
+                        'pattern': f"{obj_name}.getId()",
+                        'error_type': 'Sheet.getId() - METHOD DOES NOT EXIST! Use .getSheetId()'
                     })
             
-            # Check for correct Sheet.getSheetId() usage
-            for pattern in sheet_id_correct_patterns:
-                matches = re.findall(pattern, content, re.IGNORECASE)
-                for match in matches:
-                    self.correct_id_methods.append({
-                        'filename': file_info['original_name'],
-                        'pattern': match.strip(),
-                        'method_type': 'Sheet.getSheetId()'
-                    })
+            # 2. Check for correct usage
+            for match in re.findall(r'\.getSheetId\(\s*\)', content):
+                self.correct_id_methods.append({
+                    'filename': file_info['original_name'],
+                    'pattern': '.getSheetId()',
+                    'method_type': 'Sheet.getSheetId()'
+                })
+
+    def _apply_auto_fixes(self):
+        """Self-Healing: Automatically replaces common hallucinations with correct methods"""
+        auto_fix_registry = {
+            r'\.addParagraphText\(\)': ('.addParagraphTextItem()', 'Hallucinated Form method .addParagraphText()'),
+            r'\.addTextAreaItem\(\)': ('.addParagraphTextItem()', 'Hallucinated Form method .addTextAreaItem()'),
+            r'\.addParagraphItem\(\)': ('.addParagraphTextItem()', 'Hallucinated Form method .addParagraphItem()'),
+            r'\.getSheetBySheetId\(': ('ss.getSheets().find(s => s.getSheetId() === Number(', 'Hallucinated Sheet method .getSheetBySheetId()'),
+            r'([sS]heet[a-zA-Z0-9]*)\.getId\(\)': (r'\1.getSheetId()', 'Hallucinated Sheet.getId() -> Sheet.getSheetId()'),
+            r'([sS]preadsheet[a-zA-Z0-9]*)\.getSheetId\(\)': (r'\1.getId()', 'Hallucinated Spreadsheet.getSheetId() -> Spreadsheet.getId()'),
+            r'Sheet\.getId\(\)': ('Sheet.getSheetId()', 'Hallucinated Sheet.getId() on Object'),
+            r'\.addDateTimeItem\(': ('.addDateItem(', 'Hallucinated .addDateTimeItem() -> .addDateItem()'),
+            r';\s*\.': ('.', 'Dangling method call (semicolon before dot)'),
+            r'(ss)\.getSheetId\(\)': (r'\1.getId()', 'Hallucinated ss.getSheetId() -> ss.getId()'),
+            r'([sS]preadsheet[a-zA-Z0-9]*)\.getPublishedUrl\(\)': (r'\1.getUrl()', 'Hallucinated Spreadsheet.getPublishedUrl() -> Spreadsheet.getUrl()'),
+            r'(ss)\.getPublishedUrl\(\)': (r'\1.getUrl()', 'Hallucinated ss.getPublishedUrl() -> ss.getUrl()'),
+            r'\.setDestination\([^,)]+,\s*([^)]+)\.getSheetId\(\)': (r'.setDestination(FormApp.DestinationType.SPREADSHEET, \1.getId())', 'Form linking corrected from Sheet ID to Spreadsheet ID'),
+            r'google\.script\.url\.getScriptAppUrl\(\)': ('window.location.href', 'Hallucinated JS method .getScriptAppUrl()'),
+            r'\.addTextItem\s+[a-zA-Z0-9_]+\(': ('.addTextItem(', 'Syntax stutter: .addTextItem varName(')
+        }
+        
+        for api_key, file_info in self.parsed_files.items():
+            content = file_info['content']
+            modified = False
             
-            # Check for correct Spreadsheet.getId() usage
-            for pattern in spreadsheet_id_correct_patterns:
-                matches = re.findall(pattern, content, re.IGNORECASE)
-                for match in matches:
-                    self.correct_id_methods.append({
-                        'filename': file_info['original_name'],
-                        'pattern': match.strip(),
-                        'method_type': 'Spreadsheet.getId()'
-                    })
+            for pattern, (replacement, reason) in auto_fix_registry.items():
+                if re.search(pattern, content):
+                    file_info['content'] = re.sub(pattern, replacement, file_info['content'])
+                    self.fixes_applied.append(f"Auto-fixed {file_info['original_name']}: {reason}")
+                    modified = True
+            
+            if modified:
+                file_info['fixed'] = True
         
         # Add Sheet.getId() errors to resource creation issues
         for error in self.sheet_id_errors:
@@ -530,35 +610,6 @@ Return ONLY valid file types. Skip .txt files completely.
                         f"Form linking error: {file_info['original_name']} links to sheet ID - should link to SPREADSHEET (file) ID"
                     )
     
-    def _create_success_output(self) -> Data:
-        """Create successful output after LLM extraction"""
-        summary = self._generate_llm_summary()
-        
-        # Add resource creation validation to output
-        output_value = {
-            "files": self.parsed_files,
-            "file_count": len(self.parsed_files),
-            "manifest_present": 'appsscript' in self.parsed_files,
-            "validation_errors": self.validation_errors,
-            "llm_extraction": self.llm_extraction_result,
-            "excluded_files": self.excluded_files,
-            "fixes_applied": self.fixes_applied,
-            "resource_creation_issues": self.resource_creation_issues,
-            "placeholder_detected": self.placeholder_detected,
-            "sheet_id_errors": self.sheet_id_errors,  # 🆕 Add Sheet.getId() errors
-            "correct_id_methods": self.correct_id_methods,  # 🆕 Add correct methods
-            "parser_version": "llm-structured-v3.0-sheet-id-validator"
-        }
-        
-        return Data(
-            value=output_value,
-            text=summary,
-            metadata={
-                "success": True,
-                "llm_used": True,
-                "llm_extraction": True
-            }
-        )
     
     def _generate_llm_summary(self) -> str:
         """Generate summary of LLM extraction with Sheet.getId() validation"""
@@ -625,117 +676,13 @@ CODE CONTAINS Sheet.getId() ERRORS!
 These will cause: "sheetResults.workOrdersSheet.getId is not a function"
 DEPLOYMENT WILL FAIL UNLESS FIXED!
 Use Sheet.getSheetId() instead of Sheet.getId()!"""
+        elif hasattr(self, 'hallucination_report') and "❌" in self.hallucination_report:
+            summary += f"\n\n🚨 VALIDATION ERROR:\n{self.hallucination_report}"
         else:
             summary += "✅ READY FOR MULTI-FILE INJECTOR (NO TEXT_TXT = NO HttpError 400)"
         
         return summary
     
-    def _fallback_to_regex(self) -> Data:
-        """Fallback to regex parsing if LLM extraction fails"""
-        try:
-            logger.info("Using regex fallback parsing")
-            self.parsed_files = {}
-            self.excluded_files = []
-            
-            # Simple regex extraction
-            pattern = r'===(.+?)===\n(.*?)\n===END==='
-            matches = re.findall(pattern, self.llm_output, re.DOTALL)
-            
-            for filename, content in matches:
-                filename = filename.strip()
-                content = content.strip()
-                
-                # Skip .txt files in fallback
-                if filename.endswith('.txt'):
-                    self.excluded_files.append({
-                        'filename': filename,
-                        'reason': 'Excluded .txt file (regex fallback)',
-                        'content_preview': content[:100]
-                    })
-                    continue
-                
-                # Determine file type
-                if filename.endswith('.json'):
-                    file_type = 'JSON'
-                elif filename.endswith('.gs'):
-                    file_type = 'SERVER_JS'
-                elif filename.endswith('.html'):
-                    file_type = 'HTML'
-                else:
-                    file_type = 'SERVER_JS'
-                
-                # Generate API key
-                if filename == 'appsscript.json':
-                    api_key = 'appsscript'
-                else:
-                    api_key = re.sub(r'\.(gs|json|html)$', '', filename)
-                    if re.match(r'^\d{2}_', api_key):
-                        api_key = re.sub(r'^\d{2}_', '', api_key)
-                
-                file_info = {
-                    'original_name': filename,
-                    'content': content,
-                    'type': file_type,
-                    'full_name': filename,
-                    'extension': filename.split('.')[-1] if '.' in filename else '',
-                    'is_text_file': False,
-                    'base_name': api_key,
-                    'from_fallback': True
-                }
-                
-                self.parsed_files[api_key] = file_info
-            
-            # Process manifest
-            if 'appsscript' in self.parsed_files:
-                self._process_manifest()
-            
-            # Validate resource creation patterns even in fallback
-            self._validate_resource_creation_patterns()
-            # 🆕 Validate Sheet ID methods in fallback too
-            self._validate_sheet_id_methods()
-            
-            summary = f"""🔄 REGEX FALLBACK PARSING
-• Files extracted: {len(self.parsed_files)}
-• LLM extraction: ❌ Failed, used regex fallback
-• Resource creation issues: {len(self.resource_creation_issues)}
-• Sheet.getId() errors: {len(self.sheet_id_errors)} 🚨
-• Excluded .txt files: {len(self.excluded_files)}
-• Ready for injection: {'❌ NO (Sheet.getId() errors)' if self.sheet_id_errors else '✅ Yes (NO TEXT_TXT)'}"""
-            
-            return Data(
-                value={
-                    "files": self.parsed_files,
-                    "file_count": len(self.parsed_files),
-                    "manifest_present": 'appsscript' in self.parsed_files,
-                    "validation_errors": self.validation_errors,
-                    "llm_extraction": False,
-                    "excluded_files": self.excluded_files,
-                    "fixes_applied": self.fixes_applied,
-                    "resource_creation_issues": self.resource_creation_issues,
-                    "placeholder_detected": self.placeholder_detected,
-                    "sheet_id_errors": self.sheet_id_errors,  # 🆕
-                    "correct_id_methods": self.correct_id_methods,  # 🆕
-                    "parser_version": "regex-fallback-v3.0-sheet-id-validator"
-                },
-                text=summary,
-                metadata={
-                    "success": True,
-                    "llm_used": False,
-                    "llm_extraction": False
-                }
-            )
-            
-        except Exception as e:
-            logger.error(f"Regex fallback also failed: {e}")
-            return Data(
-                value={"error": str(e)},
-                text=f"❌ All parsing failed: {str(e)}",
-                metadata={"success": False}
-            )
-    
-    def _create_fallback_output(self) -> Data:
-        """Create output when LLM extraction fails"""
-        return self._fallback_to_regex()
     
     # ============ ADDITIONAL OUTPUT METHODS ============
     
@@ -835,36 +782,15 @@ Use Sheet.getSheetId() instead of Sheet.getId()!"""
         if self.resource_creation_issues:
             issues.extend([f"Resource creation: {issue}" for issue in self.resource_creation_issues[:3]])
         
+        # Block deployment if there are CRITICAL errors or truncation
+        has_critical_error = any("❌" in issue or "CRITICAL" in issue or "UNCLOSED" in issue for issue in issues)
         deployment_ready = len(issues) == 0 and len(self.sheet_id_errors) == 0
         
         if deployment_ready:
-            text = f"""✅ DEPLOYMENT READY (Sheet ID Validation PASSED)
-• Files: {len(self.parsed_files)} (NO TEXT_TXT types)
-• Manifest: ✅ Valid with resource creation scopes
-• Sheet ID methods: ✅ All correct (Sheet.getSheetId() used)
-• Resource creation: ✅ Actual resource creation detected
-• Placeholder IDs: ✅ None found
-• Sheet.getId() errors: ✅ None found (critical check passed)
-• Multi-File Injector: ✅ Compatible
-• Google API: ✅ Will accept all file types
-• Expected: NO HttpError 400, NO 'is not a function' errors"""
+            text = f"✅ DEPLOYMENT READY\n• Files: {len(self.parsed_files)}\n• No critical issues found."
         else:
-            text = f"""⚠️ DEPLOYMENT ISSUES ({len(issues)}):
-{chr(10).join(f'• {issue}' for issue in issues)}"""
-            
-            if self.sheet_id_errors:
-                text += f"""
+            text = f"⚠️ DEPLOYMENT ISSUES ({len(issues)}):\n" + "\n".join(f"• {issue}" for issue in issues)
 
-🚨🚨🚨 CRITICAL: SHEET.GETID() ERRORS DETECTED!
-These will cause deployment to fail with: "sheetResults.workOrdersSheet.getId is not a function"
-
-Fix instructions:
-1. NEVER use Sheet.getId() - This method doesn't exist!
-2. ALWAYS use Sheet.getSheetId() for tab IDs
-3. Use Spreadsheet.getId() for file IDs
-4. Form linking uses spreadsheet IDs (file IDs), not sheet IDs
-5. Tab URLs use #gid=${sheet.getSheetId()} format"""
-        
         return Data(
             value={
                 "deployment_ready": deployment_ready,
@@ -873,11 +799,11 @@ Fix instructions:
                 "text_txt_files": sum(1 for info in self.parsed_files.values() if info['type'] == 'TEXT_TXT'),
                 "placeholder_detected": self.placeholder_detected,
                 "resource_creation_issues": len(self.resource_creation_issues),
-                "sheet_id_errors": len(self.sheet_id_errors),  # 🆕
-                "sheet_id_error_filenames": [e['filename'] for e in self.sheet_id_errors]  # 🆕
+                "sheet_id_errors": len(self.sheet_id_errors),
+                "sheet_id_error_filenames": [e['filename'] for e in self.sheet_id_errors]
             },
             text=text,
-            metadata={"success": deployment_ready}
+            metadata={"success": not has_critical_error} # Block if critical errors exist
         )
     
     def get_resource_creation_validation(self) -> Data:

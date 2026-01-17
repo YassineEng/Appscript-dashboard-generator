@@ -282,42 +282,54 @@ class GoogleSheetCreatorTool(Component):
             return result
     
     def _generate_basic_sheet_creation(self) -> str:
-        """Generate basic sheet creation code"""
+        """Generate basic sheet creation code in Module pattern"""
         sheet_title = getattr(self, 'sheet_title', 'New Google Sheet')
         sheet_action = getattr(self, 'sheet_action', 'create_new')
         target_id = getattr(self, 'target_sheet_id', '')
         
-        if sheet_action == 'create_new':
-            return f"""function createSheet() {{
-  // Create a new spreadsheet
-  var spreadsheet = SpreadsheetApp.create('{sheet_title}');
-  var sheet = spreadsheet.getActiveSheet();
-  
-  return spreadsheet;
-}}"""
+        # Normalize function name for the module
+        func_name = 'create' + ''.join(x.title() for x in sheet_title.split())
+        func_name = re.sub(r'[^a-zA-Z0-9]', '', func_name)
         
-        elif sheet_action == 'modify_existing' and target_id:
-            return f"""function modifySheet(spreadsheetId) {{
-  // Open existing spreadsheet
-  var spreadsheet = SpreadsheetApp.openById(spreadsheetId || '{target_id}');
-  var sheet = spreadsheet.getActiveSheet() || spreadsheet.insertSheet();
-  
-  return spreadsheet;
-}}"""
-        
-        else:
-            return f"""function setupSheet() {{
-  // This function creates or modifies a sheet based on parameters
-  var spreadsheet;
-  
-  if (typeof spreadsheetId !== 'undefined' && spreadsheetId) {{
-    spreadsheet = SpreadsheetApp.openById(spreadsheetId);
-  }} else {{
-    spreadsheet = SpreadsheetApp.create('{sheet_title}');
+        return f"""const SheetCreator = {{
+  /**
+   * Creates a new spreadsheet and configuring valid sheets (tabs).
+   * @returns {{Object}} object containing real IDs for file and tabs
+   */
+  {func_name}: function() {{
+    // 1. CREATE SPREADSHEET (File)
+    // We use SpreadsheetApp.create() to generate a real file.
+    var spreadsheet = SpreadsheetApp.create('{sheet_title}');
+    var spreadsheetId = spreadsheet.getId(); // ✅ File ID (String)
+    
+    // 2. CONFIGURE DEFAULT SHEET (Tab)
+    // Every new spreadsheet comes with one sheet. We rename it.
+    var mainSheet = spreadsheet.getSheets()[0];
+    mainSheet.setName("MainData");
+    var mainSheetId = mainSheet.getSheetId(); // ✅ Tab ID (Number)
+    
+    // 3. RETURN ROBUST OBJECT
+    // This structure matches what ResourceCreator expects.
+    return {{
+      spreadsheet: spreadsheet,
+      spreadsheetId: spreadsheetId,      // 🚨 FILE ID (use for opening file)
+      spreadsheetUrl: spreadsheet.getUrl(),
+      
+      sheets: {{
+        main: {{
+          sheet: mainSheet,
+          sheetId: mainSheetId,          // 🚨 TAB ID (use for #gid=...)
+          tabUrl: spreadsheet.getUrl() + "#gid=" + mainSheetId
+        }}
+        // Add more sheets here if needed
+      }}
+    }};
   }}
-  
-  var sheet = spreadsheet.getActiveSheet();
-  return spreadsheet;
+}};
+
+// COMPATIBILITY WRAPPER (Functions for loose calls)
+function createSheet() {{
+  return SheetCreator.{func_name}();
 }}"""
     
     def _generate_formatting_code(self) -> str:

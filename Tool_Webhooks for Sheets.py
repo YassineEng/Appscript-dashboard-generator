@@ -343,19 +343,52 @@ function doPost(e) {{
     return ContentService.createTextOutput(JSON.stringify(response)).setMimeType(ContentService.MimeType.JSON);
   }}
 
+
   let {{ parameters, postData: {{ contents, type }} = {{}} }} = e;
   let response = {{}};
 
-  if (type === 'text/plain' || type === 'text/html' || type === 'application/xml') {{
-    response = {{
-      status: 'error',
-      message: `Unsupported data-type: ${{type}}`
+  // --- HYBRID PARSING LOGIC START ---
+  let jsonData = {{}};
+  let dataParsed = false;
+
+  // 1. Try JSON
+  if (type === 'application/json' || (type === '' && contents && contents.length > 0)) {{
+    try {{
+      jsonData = JSON.parse(contents);
+      dataParsed = true;
+    }} catch (err) {{
+      // JSON failed, fall through to parameters
     }}
-    lock.releaseLock();
-    return ContentService.createTextOutput(JSON.stringify(response)).setMimeType(ContentService.MimeType.JSON);
   }}
 
-  const activeSpreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  // 2. Fallback to Parameters (x-www-form-urlencoded)
+  if (!dataParsed && parameters && Object.keys(parameters).length > 0) {{
+    jsonData = parameters;
+    dataParsed = true;
+  }}
+  
+  if (!dataParsed) {{
+     response = {{
+        status: 'error',
+        message: 'No valid JSON or Form parameters detected'
+      }};
+      lock.releaseLock();
+      return ContentService.createTextOutput(JSON.stringify(response)).setMimeType(ContentService.MimeType.JSON);
+  }}
+  // --- HYBRID PARSING LOGIC END ---
+
+  // 🚨 CRITICAL FIX: Open by ID if provided, fallback to active
+  let activeSpreadsheet;
+  if (typeof Config !== 'undefined' && Config.getSpreadsheetId) {{
+     activeSpreadsheet = SpreadsheetApp.openById(Config.getSpreadsheetId());
+  }} else {{
+     activeSpreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+     if (!activeSpreadsheet) {{ // WebApp context check
+        response = {{ status: 'error', message: 'No Active Spreadsheet found (WebApp context). Config.getSpreadsheetId() required.' }};
+        return ContentService.createTextOutput(JSON.stringify(response)).setMimeType(ContentService.MimeType.JSON);
+     }}
+  }}
+
   const allSheets = activeSpreadsheet.getSheets();
 
   const activeSheetsAndNewParams = gidHandlerForPost(parameters, activeSpreadsheet, allSheets);
@@ -364,17 +397,6 @@ function doPost(e) {{
 
   let keys = [];
 
-  if (type === 'application/json' || (type === '' && contents.length > 0)) {{
-    let jsonData;
-    try {{
-      jsonData = JSON.parse(contents);
-    }} catch (e) {{
-      response = {{
-        status: 'error',
-        message: 'Invalid JSON format'
-      }};
-      return ContentService.createTextOutput(JSON.stringify(response)).setMimeType(ContentService.MimeType.JSON);
-    }};
 
     jsonData = Array.isArray(jsonData) ? jsonData.map(data => flatten(data)) : [flatten(jsonData)];
     keys = Array.isArray(jsonData) ? ((jsonData[0].constructor === Object || jsonData[0].constructor === Array) ? Object.keys(jsonData[0]) : jsonData[0]) : Object.keys(jsonData);

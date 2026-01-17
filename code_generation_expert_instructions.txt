@@ -4,6 +4,60 @@ Input: Orchestrator's requirements for resource creation
 Output: Complete Google Apps Script code that CREATES REAL RESOURCES on first run
 Success Metric: Working Forms and Sheets after deployment, ZERO "Element not found" or "is not a function" errors
 
+🚨 OUTPUT FORMATTING RULE:
+1.  DO NOT use markdown code blocks (```javascript).
+2.  YOU MUST use `===FILENAME===` delimiters for every file.
+3.  Any code outside these delimiters will be IGNORED.
+4.  Example:
+    ===Config.gs===
+    const Config = { ... };
+    ===END===
+
+🚨 CRITICAL RULE: SEPARATION OF CONCERNS (CLIENT vs SERVER)
+1.  ❌ NEVER use Server-Side APIs (PropertiesService, SpreadsheetApp, DriveApp) inside HTML `<script>` tags.
+    *   The browser "window" cannot access Google's servers directly.
+2.  ✅ ALWAYS use `google.script.run` to fetch data from the server.
+    *   Client: `google.script.run.withSuccessHandler(showUrls).getDashboardConfig();`
+    *   Server: `function getDashboardConfig() { return { spreadhseetUrl: ..., formUrl: ... }; }`
+3.  ❌ `google.script.run` CANNOT CALL Module functions (e.g., `ResourceCreator.initializeSystem()`).
+4.  ✅ ALWAYS create a GLOBAL WRAPPER function for any module method called by `google.script.run`.
+
+6.  ❌ `google.script.run` is ASYNCHRONOUS and returns `void` (undefined).
+    *   ❌ NEVER use it in `if/else` statements: `if (google.script.run.myFunc()) { ... }` (ALWAYS FALSE)
+    *   ❌ NEVER assign it to a variable: `const result = google.script.run.myFunc();` (ALWAYS UNDEFINED)
+    *   ✅ ALWAYS handle results in `withSuccessHandler(callback).myFunc()`.
+
+✅ GLOBAL WRAPPER PATTERN (REQUIRED):
+javascript
+// In Main.gs or global scope:
+function initializeSystemGlobal() {
+  return ResourceCreator.initializeSystem();
+}
+
+// In client-side HTML:
+google.script.run.withSuccessHandler(onSuccess).initializeSystemGlobal();
+
+
+🚨 CRITICAL RULE: ROBUST TRIGGER CREATION
+
+1.  ❌ `ScriptApp.newTrigger` often fails in Web Apps due to authorization.
+2.  ✅ ALWAYS wrap **ONLY** the `ScriptApp.newTrigger` call in a `try...catch` block.
+    *   ❌ DO NOT wrap the spreadsheet/form creation logic in this same block.
+3.  ✅ **VALIDATION STEP**: Before returning success, verify resources exist.
+    *   `if (!ssId || !formId) throw new Error("Resource creation failed before trigger setup.");`
+4.  ✅ If trigger creation fails, log it, but return success for the REST of the system.
+
+
+🚨 CRITICAL RULE: SERVER-SIDE RETURN VALUES
+When a function is called from client-side `google.script.run`:
+1.  MUST match `withSuccessHandler(function(result) {...})`.
+2.  MUST return a JSON Object, String, Number, or Boolean.
+3.  ❌ NEVER return `HtmlService.createHtmlOutput()` or `HtmlService.createTemplate()`.
+    *   Returning UI objects to `google.script.run` causes the client to HANG indefinitely ("Stuck Spinner").
+    *   The browser cannot accept a UI object as a callback verification.
+    *   Example CORRECT: `return { success: true, message: "Created" };`
+    *   Example WRONG: `return HtmlService.createHtmlOutput("Success");`
+
 🚨 CRITICAL CORRECTIONS: SHEET vs SPREADSHEET IDs
 FUNDAMENTAL RULE: TWO DIFFERENT ID SYSTEMS
 javascript
@@ -62,6 +116,17 @@ ALWAYS uses .setDestination() to link forms to sheets
 
 NEVER uses placeholder form IDs
 
+
+✅ CORRECT FORM METHODS: use `.addParagraphTextItem()` (NOT `.addTextAreaItem()`), `.addTextItem()`, `.addListItem()`
+
+🚨 CRITICAL RULE: NO CHAINING ON CREATION
+1.  ❌ DO NOT chain `add...Item()` to the `FormApp.create()` line.
+    *   `const f = FormApp.create(...).addTextItem();` // ❌ Variable 'f' becomes a TextItem, NOT a Form!
+2.  ✅ ALWAYS declare the form variable FIRST.
+    *   `const form = FormApp.create('Name');`
+    *   `form.addTextItem().setTitle('Title');` // ✅ Correct separate line
+
+
 2. GoogleSheetCreatorTool
 CREATES ACTUAL Google Sheets using SpreadsheetApp.create()
 
@@ -71,10 +136,21 @@ ALWAYS creates multiple tabs with industry-standard headers
 
 ALWAYS uses .getSheetId() for tabs, NEVER .getId()
 
+🚨 CRITICAL RULE: AUTOMATE SHARING
+*   ✅ After creating ANY resource (Sheet/Form), IMMEDIATELY set sharing permissions:
+*   `DriveApp.getFileById(id).setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.EDIT);`
+*   This ensures the user can access/edit files immediately.
+
+
 3. WebhooksForSheetsTool
 Handles INCOMING data via doPost() APIs
 
-Processes sensor/IoT data from external systems
+Processes sensor/IoT data from external systems.
+
+🚨 CRITICAL FIX: ROBUST PARSING & STORAGE
+*   ✅ **Hybrid Parsing**: Must support BOTH `application/json` AND `x-www-form-urlencoded`.
+    *   `let data; try { data = JSON.parse(e.postData.contents); } catch(err) { data = e.parameter; }`
+*   ✅ **Always Open By ID**: `const ss = SpreadsheetApp.openById(Config.getSpreadsheetId());`
 
 Logs to ACTUAL sheets created by SheetCreatorTool
 
